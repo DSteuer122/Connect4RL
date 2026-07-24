@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>substrate</title>
+<style>
+  body{margin:0;background:#0a0a0c;color:#c8c8d0;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;
+       display:flex;justify-content:center;padding:24px;gap:24px;flex-wrap:wrap}
+  canvas{background:#000;border:1px solid #23232a;image-rendering:pixelated;cursor:crosshair}
+  #panel{max-width:300px}
+  h2{font-size:13px;letter-spacing:.12em;text-transform:uppercase;color:#6f6f80;margin:0 0 10px;font-weight:500}
+  table{border-collapse:collapse;width:100%;margin-bottom:20px}
+  td{padding:2px 0;vertical-align:top}
+  td.k{color:#e8e8f0;width:34px}
+  td.v{color:#8c8c9c}
+  .note{color:#6f6f80;margin-bottom:18px}
+  .recipe{color:#8c8c9c;margin-bottom:5px}
+  .recipe b{color:#d8d8e4;font-weight:500}
+  #stats{color:#5a5a68;margin-top:14px;font-size:12px}
+</style>
+</head>
+<body>
+
+<canvas id="c" width="512" height="512"></canvas>
+
+<div id="panel">
+  <h2>operators</h2>
+  <table>
+    <tr><td class="k">A</td><td class="v">gather &mdash; pull toward cursor</td></tr>
+    <tr><td class="k">S</td><td class="v">draw &mdash; matter enters the world here</td></tr>
+    <tr><td class="k">D</td><td class="v">heat &mdash; add energy</td></tr>
+    <tr><td class="k">F</td><td class="v">bind &mdash; spend energy to make order</td></tr>
+    <tr><td class="k">J</td><td class="v">fling &mdash; push along mouse motion</td></tr>
+    <tr><td class="k">K</td><td class="v">burst &mdash; push outward</td></tr>
+    <tr><td class="k">L</td><td class="v">still &mdash; damp motion</td></tr>
+    <tr><td class="k">;</td><td class="v">void &mdash; remove everything</td></tr>
+    <tr><td class="k">R</td><td class="v">reset</td></tr>
+  </table>
+
+  <p class="note">Hold keys. Move the mouse. Operators read the local state, so the
+  same key does different things depending on what is already there.</p>
+
+  <p class="note"><b>Order means permanence.</b> Loose matter fades and loose heat
+  bleeds away. Bound matter holds itself together, holds its heat, and stays until
+  you unmake it. You cannot bind empty space &mdash; structure needs substance to sit in.</p>
+
+  <h2>found, not coded</h2>
+  <p class="recipe"><b>S S A F F</b> &rarr; a permanent object</p>
+  <p class="recipe"><b>S S A D F F</b> &rarr; an ember that keeps burning</p>
+  <p class="recipe"><b>&hellip; then J</b> &rarr; throw it, intact</p>
+  <p class="recipe"><b>D</b> held on a bound object &rarr; eats its structure, <i>then</i> detonates</p>
+  <p class="recipe"><b>S S A D</b> &rarr; blast &mdash; nothing was binding it</p>
+
+  <div id="stats"></div>
+</div>
+
+<script>
+// ---------------------------------------------------------------------------
+// THE SUBSTRATE
+// Three fields per cell. Nothing here knows what a "fireball" is.
+//   d = density  (stuff)
+//   e = energy   (agitation)
+//   o = order    (structure, 0..1) -- suppresses diffusion & pressure
+// Plus a velocity field (vx, vy) that carries the others around.
+// ---------------------------------------------------------------------------
+const N = 128, SZ = N * N;
+const IX = (x, y) => x + y * N;
+
+let d, e, o, vx, vy;
+const td = new Float32Array(SZ), te = new Float32Array(SZ), to = new Float32Array(SZ);
+
+function reset() {
+  d  = new Float32Array(SZ);
+  e  = new Float32Array(SZ);
+  o  = new Float32Array(SZ);
+  vx = new Float32Array(SZ);
+  vy = new Float32Array(SZ);
+}
+reset();
+
+// --- tuning constants: this is where you'll actually spend your time ---
+const PRESSURE   = 0.60;  // how hard LOOSE density pushes itself apart
+const ENERGY_AMP = 6.0;   // energy amplifies that push             <- nonlinearity
+const COHESION   = 0.85;  // BOUND density pulls itself together    <- makes objects
+const SATURATE   = 1.6;   // density at which cohesion gives up (prevents collapse)
+const CORE       = 0.14;  // always-on repulsion, the hard core of matter
+const DIFFUSE_D  = 0.14;
+const DIFFUSE_E  = 0.30;
+const DAMP       = 0.985;
+const BURN       = 0.55;  // rate energy destroys order
+const RELEASE    = 0.65;  // energy freed by destroyed order        <- autocatalysis
+const DECAY      = 0.009; // loose matter fades. bound matter does not.
+const COOL_LOOSE = 0.955; // loose heat bleeds away fast
+const COOL_BOUND = 0.999; // order insulates -- bound heat persists
+
+function sample(f, x, y) {
+  x = x < 0 ? 0 : x > N - 1.001 ? N - 1.001 : x;
+  y = y < 0 ? 0 : y > N - 1.001 ? N - 1.001 : y;
+  const i0 = x | 0, j0 = y | 0, i1 = i0 + 1, j1 = j0 + 1;
+  const s1 = x - i0, s0 = 1 - s1, t1 = y - j0, t0 = 1 - t1;
+  return s0 * (t0 * f[IX(i0, j0)] + t1 * f[IX(i0, j1)])
+       + s1 * (t0 * f[IX(i1, j0)] + t1 * f[IX(i1, j1)]);
+}
+
+// RULE 1 -- advection: the velocity field carries everything with it.
+function advect() {
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const i = IX(x, y);
+    const px = x - vx[i], py = y - vy[i];
+    td[i] = sample(d, px, py);
+    te[i] = sample(e, px, py);
+    to[i] = sample(o, px, py);
+  }
+  d.set(td); e.set(te); o.set(to);
+}
+
+// RULE 2 -- pressure: density pushes down its own gradient.
+// Order resists it. Energy amplifies it. That coupling is the nonlinearity
+// that makes solids, gases, and explosions all fall out of one rule.
+function pressure() {
+  for (let y = 1; y < N - 1; y++) for (let x = 1; x < N - 1; x++) {
+    const i = IX(x, y);
+    const gx = (d[IX(x + 1, y)] - d[IX(x - 1, y)]) * 0.5;
+    const gy = (d[IX(x, y + 1)] - d[IX(x, y - 1)]) * 0.5;
+    // loose density repels itself, and energy multiplies the repulsion
+    const repel = CORE + PRESSURE * (1 - o[i]) * (1 + e[i] * ENERGY_AMP);
+    // bound density ATTRACTS -- but gives up once it is packed tight,
+    // which is what stops a bound blob from collapsing to a point
+    const attract = COHESION * o[i] * Math.max(0, 1 - d[i] / SATURATE);
+    const p = repel - attract;
+    vx[i] = (vx[i] - gx * p) * DAMP;
+    vy[i] = (vy[i] - gy * p) * DAMP;
+    const sp = Math.hypot(vx[i], vy[i]);
+    if (sp > 3) { vx[i] *= 3 / sp; vy[i] *= 3 / sp; }
+  }
+}
+
+// RULE 3 -- diffusion, suppressed by order. Structured regions hold together.
+function diffuse(f, tf, rate) {
+  for (let y = 1; y < N - 1; y++) for (let x = 1; x < N - 1; x++) {
+    const i = IX(x, y);
+    const lap = f[IX(x - 1, y)] + f[IX(x + 1, y)] + f[IX(x, y - 1)] + f[IX(x, y + 1)] - 4 * f[i];
+    tf[i] = f[i] + rate * (1 - o[i]) * lap * 0.25;
+  }
+  f.set(tf);
+}
+
+// RULE 4 -- reaction: energy burns order, burning order releases energy.
+// Self-sustaining until fuel runs out. Nobody coded "fire."
+function react() {
+  for (let i = 0; i < SZ; i++) {
+    const burn = BURN * e[i] * o[i];
+    o[i] -= burn;
+    if (o[i] < 0) o[i] = 0;
+
+    // order insulates: bound heat lingers, loose heat bleeds off
+    const cool = COOL_LOOSE + (COOL_BOUND - COOL_LOOSE) * o[i];
+    e[i] = (e[i] + burn * RELEASE) * cool;
+    if (e[i] < 1e-6) e[i] = 0;
+
+    // loose matter dissipates back to nothing. bound matter persists.
+    d[i] *= 1 - DECAY * (1 - o[i]);
+
+    // structure needs substance to inhere in -- you cannot bind empty space
+    const cap = d[i] * 0.8;
+    if (o[i] > cap) o[i] = cap;
+    if (o[i] > 1) o[i] = 1;
+  }
+}
+
+function edges() {
+  for (let k = 0; k < N; k++) {
+    for (const i of [IX(k,0), IX(k,N-1), IX(0,k), IX(N-1,k)]) {
+      d[i] = e[i] = o[i] = vx[i] = vy[i] = 0;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// THE OPERATOR LAYER -- eight local transformations. Each reads the field it
+// lands in, which is why sequence matters without any explicit grammar.
+// ---------------------------------------------------------------------------
+let mx = 64, my = 64, mdx = 0, mdy = 0;
+const held = new Set();
+
+function stamp(fn, radius) {
+  const x0 = Math.max(1, (mx - radius) | 0), x1 = Math.min(N - 2, Math.ceil(mx + radius));
+  const y0 = Math.max(1, (my - radius) | 0), y1 = Math.min(N - 2, Math.ceil(my + radius));
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const dx = x - mx, dy = y - my, dist = Math.hypot(dx, dy);
+    if (dist > radius) continue;
+    fn(IX(x, y), 1 - dist / radius, dx / (dist + 0.001), dy / (dist + 0.001));
+  }
+}
+
+const ops = {
+  KeyA: () => stamp((i, w, ux, uy) => { vx[i] -= ux * 0.22 * w; vy[i] -= uy * 0.22 * w; }, 14),
+  KeyS: () => stamp((i, w) => { d[i] += 0.10 * w; e[i] += 0.004 * w; }, 6),
+  KeyD: () => stamp((i, w) => { e[i] += 0.030 * w; }, 7),
+  KeyF: () => stamp((i, w) => {                       // bind: costs energy
+      const spend = Math.min(e[i], 0.030 * w);
+      e[i] -= spend;
+      o[i] = Math.min(1, o[i] + spend * 2.2 + 0.006 * w);
+    }, 8),
+  KeyJ: () => stamp((i, w) => { vx[i] += mdx * 0.30 * w; vy[i] += mdy * 0.30 * w; }, 9),
+  KeyK: () => stamp((i, w, ux, uy) => { vx[i] += ux * 0.25 * w; vy[i] += uy * 0.25 * w; }, 12),
+  KeyL: () => stamp((i, w) => { vx[i] *= 1 - 0.4 * w; vy[i] *= 1 - 0.4 * w; }, 10),
+  Semicolon: () => stamp((i, w) => { d[i] *= 1 - .12 * w; e[i] *= 1 - .12 * w; o[i] *= 1 - .12 * w; }, 10)
+};
+
+// ---------------------------------------------------------------------------
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const off = document.createElement('canvas'); off.width = off.height = N;
+const octx = off.getContext('2d');
+const img = octx.createImageData(N, N);
+ctx.imageSmoothingEnabled = false;
+
+cv.addEventListener('mousemove', ev => {
+  const r = cv.getBoundingClientRect();
+  const nx = (ev.clientX - r.left) / r.width * N, ny = (ev.clientY - r.top) / r.height * N;
+  mdx = nx - mx; mdy = ny - my; mx = nx; my = ny;
+});
+addEventListener('keydown', ev => {
+  if (ev.code === 'KeyR') reset();
+  if (ops[ev.code]) { held.add(ev.code); ev.preventDefault(); }
+});
+addEventListener('keyup', ev => held.delete(ev.code));
+
+let frame = 0;
+function loop() {
+  for (const k of held) ops[k]();
+
+  advect();
+  pressure();
+  diffuse(d, td, DIFFUSE_D);
+  diffuse(e, te, DIFFUSE_E);
+  react();
+  edges();
+
+  const px = img.data;
+  for (let i = 0; i < SZ; i++) {
+    const D = d[i], E = e[i], O = o[i];
+    let r = D * 90 + E * 900, g = D * 70 + E * 380 + O * 40, b = D * 110 + O * 150 + E * 60;
+    px[i*4]   = r > 255 ? 255 : r;
+    px[i*4+1] = g > 255 ? 255 : g;
+    px[i*4+2] = b > 255 ? 255 : b;
+    px[i*4+3] = 255;
+  }
+  octx.putImageData(img, 0, 0);
+  ctx.drawImage(off, 0, 0, cv.width, cv.height);
+
+  // conservation check: with no operators held, total density should hold steady.
+  if ((frame++ & 15) === 0) {
+    let sd = 0, se = 0, so = 0;
+    for (let i = 0; i < SZ; i++) { sd += d[i]; se += e[i]; so += o[i]; }
+    document.getElementById('stats').textContent =
+      `density ${sd.toFixed(1)}   energy ${se.toFixed(1)}   order ${so.toFixed(1)}`;
+  }
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>

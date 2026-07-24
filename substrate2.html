@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>substrate II</title>
+<style>
+  body{margin:0;background:#0a0a0c;color:#c8c8d0;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;
+       display:flex;justify-content:center;padding:24px;gap:24px;flex-wrap:wrap}
+  canvas{background:#000;border:1px solid #23232a;image-rendering:pixelated;cursor:crosshair}
+  #panel{max-width:320px}
+  h2{font-size:13px;letter-spacing:.12em;text-transform:uppercase;color:#6f6f80;margin:0 0 10px;font-weight:500}
+  table{border-collapse:collapse;width:100%;margin-bottom:16px}
+  td{padding:2px 0;vertical-align:top}
+  td.k{color:#e8e8f0;width:34px}
+  td.v{color:#8c8c9c}
+  .note{color:#6f6f80;margin-bottom:14px}
+  .note b{color:#d8d8e4;font-weight:500}
+  #stats{color:#5a5a68;margin-top:14px;font-size:11.5px;line-height:1.6}
+  #palette{display:grid;grid-template-columns:repeat(9,1fr);gap:4px;margin-bottom:6px}
+  .slot{aspect-ratio:1;border:1px solid #23232a;border-radius:3px;display:flex;
+        flex-direction:column;align-items:center;justify-content:center;font-size:10px;color:#5a5a68;
+        background:#111114;position:relative;overflow:hidden}
+  .slot .n{position:absolute;top:1px;left:2px;font-size:8px;color:#5a5a68;z-index:1}
+  .slot .lab{position:absolute;bottom:0;width:100%;text-align:center;font-size:7px;color:#000;
+             background:rgba(255,255,255,.65);line-height:1.3;z-index:1}
+  .slot.empty .n{color:#3a3a44}
+</style>
+</head>
+<body>
+
+<canvas id="c" width="512" height="512"></canvas>
+
+<div id="panel">
+  <h2>properties</h2>
+  <table>
+    <tr><td class="k">S</td><td class="v">fill &mdash; matter enters the world</td></tr>
+    <tr><td class="k">D</td><td class="v">excite &mdash; add energy</td></tr>
+    <tr><td class="k">F</td><td class="v">bind &mdash; spend energy to make order</td></tr>
+    <tr><td class="k">G</td><td class="v">polarize + &mdash; push charge positive</td></tr>
+    <tr><td class="k">H</td><td class="v">polarize &minus; &mdash; push charge negative</td></tr>
+    <tr><td class="k">A</td><td class="v">gather &mdash; pull toward cursor</td></tr>
+    <tr><td class="k">J</td><td class="v">fling &mdash; push along mouse motion</td></tr>
+    <tr><td class="k">K</td><td class="v">burst &mdash; push outward</td></tr>
+    <tr><td class="k">L</td><td class="v">still &mdash; damp motion</td></tr>
+    <tr><td class="k">;</td><td class="v">void &mdash; erase toward nothing</td></tr>
+    <tr><td class="k">R</td><td class="v">reset the world (keeps your palette)</td></tr>
+  </table>
+
+  <p class="note">Hold any set of keys at once. Every property just nudges the same
+  four numbers &mdash; <b>mass, energy, order, charge</b> &mdash; at the cursor. There is no
+  recipe list underneath this: what a combination becomes is whatever the shared
+  physics resolves it to, not a case someone wrote for it.</p>
+
+  <p class="note"><b>Order is permanence, absolutely.</b> Cross the threshold and
+  that matter freezes exactly as it is &mdash; no drift, no fade &mdash; regardless of which
+  properties got it there. It stays until enough heat burns back through the order
+  and melts it loose again. You can't bind empty space; order needs mass to sit in.</p>
+
+  <p class="note">Charge pulls opposite polarities together and pushes like ones
+  apart, while things are still fluid. Use it to carry two separate creations into
+  contact before you commit them &mdash; that's how you combine, not a special key.</p>
+
+  <h2>capture what you find</h2>
+  <p class="note">Hold <b>C</b> and press a number over something bound, to save it.
+  Press that number again anywhere to paint it back into being, already permanent.
+  Your palette is saved to this browser and outlives a reload &mdash; what you find,
+  you keep.</p>
+  <div id="palette"></div>
+
+  <div id="stats"></div>
+</div>
+
+<script>
+// ---------------------------------------------------------------------------
+// THE SUBSTRATE, take two.
+// Four fields per cell, all generic, all symmetric in how the engine treats them:
+//   m = mass      (stuff)
+//   e = energy    (agitation)
+//   o = order     (structure 0..1 -- built only by spending energy, gates everything)
+//   q = charge    (polarity -1..1)
+// Plus velocity (vx, vy). No field is special-cased per "material" -- fire, metal,
+// magnets, whatever you find, are all just points in this same 4D space.
+// ---------------------------------------------------------------------------
+const N = 128, SZ = N * N;
+const IX = (x, y) => x + y * N;
+
+let m, e, o, q, vx, vy;
+const tm = new Float32Array(SZ), te = new Float32Array(SZ), to = new Float32Array(SZ), tq = new Float32Array(SZ);
+
+function reset() {
+  m  = new Float32Array(SZ);
+  e  = new Float32Array(SZ);
+  o  = new Float32Array(SZ);
+  q  = new Float32Array(SZ);
+  vx = new Float32Array(SZ);
+  vy = new Float32Array(SZ);
+}
+reset();
+
+// --- generic constants: same handful of rules, reused across every axis ---
+const PRESSURE   = 0.15;   // loose mass repels itself
+const ENERGY_AMP = 2.0;    // energy amplifies that repulsion         <- nonlinearity
+const COHESION   = 0.85;   // bound mass attracts itself              <- makes objects
+const SATURATE   = 1.6;    // mass at which cohesion gives up (no collapse to a point)
+const CORE       = 0.03;   // always-on repulsion, the hard core of matter
+const Q_STRENGTH = 0.55;   // charge's self-field force -- same trick as mass, signed
+const DIFFUSE_M  = 0.04;
+const DIFFUSE_E  = 0.30;
+const DIFFUSE_Q  = 0.10;
+const DAMP       = 0.985;
+const BURN       = 0.55;   // energy eats order, always -- permanent or not
+const RELEASE    = 0.65;   // energy freed by destroyed order         <- autocatalysis
+const DECAY_M    = 0.009;  // loose mass fades
+const DECAY_Q    = 0.020;  // loose charge fades faster -- polarity is flighty
+const COOL_LOOSE = 0.955;
+const COOL_BOUND = 0.999;  // order insulates -- bound heat lingers
+const LOCK       = 0.65;   // order past this: frozen, absolute, until burned back down
+
+function sample(f, x, y) {
+  x = x < 0 ? 0 : x > N - 1.001 ? N - 1.001 : x;
+  y = y < 0 ? 0 : y > N - 1.001 ? N - 1.001 : y;
+  const i0 = x | 0, j0 = y | 0, i1 = i0 + 1, j1 = j0 + 1;
+  const s1 = x - i0, s0 = 1 - s1, t1 = y - j0, t0 = 1 - t1;
+  return s0 * (t0 * f[IX(i0, j0)] + t1 * f[IX(i0, j1)])
+       + s1 * (t0 * f[IX(i1, j0)] + t1 * f[IX(i1, j1)]);
+}
+
+// RULE 1 -- advection: velocity carries everything with it. Mass, energy, and
+// charge are extensive -- how much of them exists is a real, additive total --
+// so they're forward-splatted, the only scheme that conserves that total
+// exactly regardless of how the flow converges or diverges. Order is different:
+// it's an intensive, bounded 0..1 property (how bound THIS point is), not an
+// amount, so splatting it additively would let two converging sources sum past
+// 1 and corrupt everything downstream that assumes order stays in range. It
+// gets ordinary backward sampling instead, which an interpolated bounded value
+// can never escape.
+function advect() {
+  tm.fill(0); te.fill(0); tq.fill(0);
+  for (let y = 1; y < N - 1; y++) for (let x = 1; x < N - 1; x++) {
+    const i = IX(x, y);
+
+    to[i] = sample(o, x - vx[i], y - vy[i]);
+
+    const dx = Math.min(N - 1.001, Math.max(0, x + vx[i]));
+    const dy = Math.min(N - 1.001, Math.max(0, y + vy[i])); // walls contain -- nothing you make is lost off-screen
+    const x0 = dx | 0, y0 = dy | 0, x1 = x0 + 1, y1 = y0 + 1;
+    const sx = dx - x0, sy = dy - y0;
+    const w00 = (1 - sx) * (1 - sy), w10 = sx * (1 - sy), w01 = (1 - sx) * sy, w11 = sx * sy;
+    const i00 = IX(x0, y0), i10 = IX(x1, y0), i01 = IX(x0, y1), i11 = IX(x1, y1);
+    const M = m[i], E = e[i], Q = q[i];
+    tm[i00] += M * w00; tm[i10] += M * w10; tm[i01] += M * w01; tm[i11] += M * w11;
+    te[i00] += E * w00; te[i10] += E * w10; te[i01] += E * w01; te[i11] += E * w11;
+    tq[i00] += Q * w00; tq[i10] += Q * w10; tq[i01] += Q * w01; tq[i11] += Q * w11;
+  }
+  m.set(tm); e.set(te); o.set(to); q.set(tq);
+}
+
+// RULE 2 -- pressure: mass pushes down its own gradient, order resists it,
+// energy amplifies it. Charge pushes/pulls down its OWN gradient too, the same
+// self-field trick applied to a signed axis instead of a positive one -- a new
+// property (charge) got real physics for free, no bespoke code path.
+function pressure() {
+  for (let y = 1; y < N - 1; y++) for (let x = 1; x < N - 1; x++) {
+    const i = IX(x, y);
+    const gx = (m[IX(x + 1, y)] - m[IX(x - 1, y)]) * 0.5;
+    const gy = (m[IX(x, y + 1)] - m[IX(x, y - 1)]) * 0.5;
+    const repel = CORE + PRESSURE * (1 - o[i]) * (1 + e[i] * ENERGY_AMP);
+    const attract = COHESION * o[i] * Math.max(0, 1 - m[i] / SATURATE);
+    const p = repel - attract;
+
+    const gqx = (q[IX(x + 1, y)] - q[IX(x - 1, y)]) * 0.5;
+    const gqy = (q[IX(x, y + 1)] - q[IX(x, y - 1)]) * 0.5;
+    const cf = -Q_STRENGTH * q[i]; // like charges repel, opposite attract
+
+    vx[i] = (vx[i] - gx * p + gqx * cf) * DAMP;
+    vy[i] = (vy[i] - gy * p + gqy * cf) * DAMP;
+    const sp = Math.hypot(vx[i], vy[i]);
+    if (sp > 3) { vx[i] *= 3 / sp; vy[i] *= 3 / sp; }
+  }
+}
+
+// RULE 2.5 -- the one truly special case in this whole engine: past the lock
+// threshold, motion stops and order snaps to its ceiling. Permanence isn't an
+// asymptote you approach, it's a line you cross -- and every suppression term
+// elsewhere (diffuse, decay) is already written as a function of order, so
+// pinning it to 1 here is what makes them all fall to exactly zero, with no
+// separate "is this cell locked" check needed anywhere else.
+function freezeLocked() {
+  for (let i = 0; i < SZ; i++) if (o[i] > LOCK) { vx[i] = 0; vy[i] = 0; o[i] = 1; }
+}
+
+// RULE 3 -- diffusion, suppressed by order. Reused verbatim for mass, energy,
+// and charge -- one operator, three axes. Flux is computed once per edge and
+// moved from one side to the other, so it can redistribute but never create --
+// gating it by one side's order alone (instead of both sides') would let it
+// leak an unbounded amount wherever order varies across a boundary.
+function diffuse(f, tf, rate) {
+  tf.set(f);
+  for (let y = 1; y < N - 1; y++) for (let x = 1; x < N - 1; x++) {
+    const i = IX(x, y), iR = IX(x + 1, y), iD = IX(x, y + 1);
+    const fluxR = rate * (1 - o[i]) * (1 - o[iR]) * (f[iR] - f[i]) * 0.25;
+    const fluxD = rate * (1 - o[i]) * (1 - o[iD]) * (f[iD] - f[i]) * 0.25;
+    tf[i] += fluxR + fluxD;
+    tf[iR] -= fluxR;
+    tf[iD] -= fluxD;
+  }
+  f.set(tf);
+}
+
+// RULE 4 -- reaction: energy burns order, burning order releases energy.
+// Burn always runs, even on locked matter -- that's how you melt something back
+// out of permanence. But mass and charge only decay while NOT locked: cross
+// the line and your substance itself stops fading, full stop.
+function react() {
+  for (let i = 0; i < SZ; i++) {
+    const lockedBefore = o[i] > LOCK;
+    const burn = BURN * e[i] * o[i];
+    o[i] -= burn;
+    if (o[i] < 0) o[i] = 0;
+
+    const cool = COOL_LOOSE + (COOL_BOUND - COOL_LOOSE) * o[i];
+    e[i] = (e[i] + burn * RELEASE) * cool;
+    if (e[i] < 1e-6) e[i] = 0;
+
+    if (!lockedBefore) {
+      m[i] *= 1 - DECAY_M * (1 - o[i]);
+      q[i] *= 1 - DECAY_Q * (1 - o[i]);
+    }
+
+    const cap = m[i] * 0.8; // structure needs substance -- can't bind empty space
+    if (o[i] > cap) o[i] = cap;
+    if (o[i] > 1) o[i] = 1;
+    if (q[i] > 1) q[i] = 1; else if (q[i] < -1) q[i] = -1;
+  }
+}
+
+// The wall ring never gets its own pressure pass (that loop runs 1..N-2), so
+// anything splatted onto it would carry stale velocity forever. Keep it inert,
+// not empty -- matter that reaches a wall stays there instead of vanishing.
+function edges() {
+  for (let k = 0; k < N; k++) {
+    for (const i of [IX(k,0), IX(k,N-1), IX(0,k), IX(N-1,k)]) {
+      vx[i] = vy[i] = 0;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PROPERTIES -- each one just stamps a contribution into the shared space.
+// None of them know about each other; nothing here is a sequence.
+// ---------------------------------------------------------------------------
+let mx = 64, my = 64, mdx = 0, mdy = 0;
+const held = new Set();
+
+function stamp(fn, radius) {
+  const x0 = Math.max(1, (mx - radius) | 0), x1 = Math.min(N - 2, Math.ceil(mx + radius));
+  const y0 = Math.max(1, (my - radius) | 0), y1 = Math.min(N - 2, Math.ceil(my + radius));
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const dx = x - mx, dy = y - my, dist = Math.hypot(dx, dy);
+    if (dist > radius) continue;
+    fn(IX(x, y), 1 - dist / radius, dx / (dist + 0.001), dy / (dist + 0.001));
+  }
+}
+
+const ops = {
+  KeyS: () => stamp((i, w) => { m[i] += 0.10 * w; e[i] += 0.004 * w; }, 6),
+  KeyD: () => stamp((i, w) => { e[i] += 0.030 * w; }, 7),
+  KeyF: () => stamp((i, w) => {                       // bind: costs energy
+      const spend = Math.min(e[i], 0.030 * w);
+      e[i] -= spend;
+      o[i] = Math.min(1, o[i] + spend * 6.0 + 0.020 * w);
+    }, 8),
+  KeyG: () => stamp((i, w) => { q[i] = Math.min(1, q[i] + 0.05 * w); }, 8),
+  KeyH: () => stamp((i, w) => { q[i] = Math.max(-1, q[i] - 0.05 * w); }, 8),
+  KeyA: () => stamp((i, w, ux, uy) => { vx[i] -= ux * 0.22 * w; vy[i] -= uy * 0.22 * w; }, 14),
+  KeyJ: () => stamp((i, w) => { vx[i] += mdx * 0.30 * w; vy[i] += mdy * 0.30 * w; }, 9),
+  KeyK: () => stamp((i, w, ux, uy) => { vx[i] += ux * 0.25 * w; vy[i] += uy * 0.25 * w; }, 12),
+  KeyL: () => stamp((i, w) => { vx[i] *= 1 - 0.4 * w; vy[i] *= 1 - 0.4 * w; }, 10),
+  Semicolon: () => stamp((i, w) => { m[i] *= 1 - .12 * w; e[i] *= 1 - .12 * w; o[i] *= 1 - .12 * w; q[i] *= 1 - .12 * w; }, 10),
+};
+
+// ---------------------------------------------------------------------------
+// CAPTURE / PALETTE -- what you discover, you keep. A slot just holds a point
+// in the same 4D space; recalling it paints that point back in, already past
+// the lock threshold. No new mechanic, just the same fields, saved and replayed.
+// ---------------------------------------------------------------------------
+const PALETTE_KEY = 'substrate2-palette';
+let palette = new Array(9).fill(null);
+try {
+  const saved = JSON.parse(localStorage.getItem(PALETTE_KEY) || 'null');
+  if (Array.isArray(saved) && saved.length === 9) palette = saved;
+} catch (err) {}
+
+function savePalette() {
+  try { localStorage.setItem(PALETTE_KEY, JSON.stringify(palette)); } catch (err) {}
+}
+
+function captureAt(radius) {
+  let sm = 0, se = 0, so = 0, sq = 0, sw = 0;
+  const x0 = Math.max(1, (mx - radius) | 0), x1 = Math.min(N - 2, Math.ceil(mx + radius));
+  const y0 = Math.max(1, (my - radius) | 0), y1 = Math.min(N - 2, Math.ceil(my + radius));
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const dx = x - mx, dy = y - my, dist = Math.hypot(dx, dy);
+    if (dist > radius) continue;
+    const i = IX(x, y);
+    const w = (1 - dist / radius) * o[i]; // weight by nearness AND by how ordered it is
+    sm += m[i] * w; se += e[i] * w; so += o[i] * w; sq += q[i] * w; sw += w;
+  }
+  if (sw < 0.05) return null;
+  return { m: sm / sw, e: se / sw, o: Math.max(so / sw, 0.8), q: sq / sw };
+}
+
+function captureToSlot(idx) {
+  const v = captureAt(10);
+  if (!v) return;
+  palette[idx] = v;
+  savePalette();
+  renderPalette();
+}
+
+function stampPalette(idx) {
+  const p = palette[idx];
+  if (!p) return;
+  stamp((i, w) => {
+    m[i] += p.m * 0.6 * w;
+    e[i] += p.e * 0.3 * w;
+    o[i] = Math.max(o[i], p.o * w);
+    q[i] += p.q * 0.6 * w;
+  }, 8);
+}
+
+function nameFor(v) {
+  const items = [
+    ['heavy', v.m],
+    ['hot', v.e],
+    ['bound', v.o],
+    ['+charged', Math.max(0, v.q)],
+    ['-charged', Math.max(0, -v.q)],
+  ];
+  items.sort((a, b) => b[1] - a[1]);
+  const picked = items.filter(i => i[1] > 0.05).slice(0, 2).map(i => i[0]);
+  return picked.length ? picked.join(' ') : 'faint';
+}
+
+function swatchFor(v) {
+  let r = v.m * 90 + v.e * 900, g = v.m * 70 + v.e * 380 + v.o * 40, b = v.m * 110 + v.o * 150 + v.e * 60;
+  if (v.q > 0) r += v.q * 200; else b += -v.q * 200;
+  const cl = x => Math.max(0, Math.min(255, x | 0));
+  return `rgb(${cl(r)},${cl(g)},${cl(b)})`;
+}
+
+const paletteEl = document.getElementById('palette');
+function renderPalette() {
+  paletteEl.innerHTML = '';
+  for (let i = 0; i < 9; i++) {
+    const div = document.createElement('div');
+    const p = palette[i];
+    div.className = 'slot' + (p ? '' : ' empty');
+    if (p) div.style.background = swatchFor(p);
+    div.innerHTML = `<span class="n">${i + 1}</span>` + (p ? `<span class="lab">${nameFor(p)}</span>` : '');
+    paletteEl.appendChild(div);
+  }
+}
+renderPalette();
+
+// ---------------------------------------------------------------------------
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const off = document.createElement('canvas'); off.width = off.height = N;
+const octx = off.getContext('2d');
+const img = octx.createImageData(N, N);
+ctx.imageSmoothingEnabled = false;
+
+cv.addEventListener('mousemove', ev => {
+  const r = cv.getBoundingClientRect();
+  const nx = (ev.clientX - r.left) / r.width * N, ny = (ev.clientY - r.top) / r.height * N;
+  mdx = nx - mx; mdy = ny - my; mx = nx; my = ny;
+});
+
+addEventListener('keydown', ev => {
+  if (ev.code === 'KeyR') { reset(); return; }
+  if (ev.code === 'KeyC') { held.add('KeyC'); ev.preventDefault(); return; }
+  if (ev.code.startsWith('Digit')) {
+    const idx = Number(ev.code.slice(5)) - 1;
+    if (idx < 0 || idx > 8) return;
+    ev.preventDefault();
+    if (held.has('KeyC')) captureToSlot(idx);
+    else held.add(ev.code);
+    return;
+  }
+  if (ops[ev.code]) { held.add(ev.code); ev.preventDefault(); }
+});
+addEventListener('keyup', ev => held.delete(ev.code));
+
+let frame = 0;
+function loop() {
+  for (const k of held) {
+    if (ops[k]) ops[k]();
+    else if (k.startsWith('Digit')) stampPalette(Number(k.slice(5)) - 1);
+  }
+
+  pressure();
+  freezeLocked();
+  advect();
+  diffuse(m, tm, DIFFUSE_M);
+  diffuse(e, te, DIFFUSE_E);
+  diffuse(q, tq, DIFFUSE_Q);
+  react();
+  edges();
+
+  const px = img.data;
+  for (let i = 0; i < SZ; i++) {
+    const M = m[i], E = e[i], O = o[i], Q = q[i];
+    let r = M * 90 + E * 900, g = M * 70 + E * 380 + O * 40, b = M * 110 + O * 150 + E * 60;
+    if (Q > 0) r += Q * 200; else b += -Q * 200;
+    if (O > LOCK) { const gl = (O - LOCK) / (1 - LOCK) * 80; r += gl; g += gl; b += gl; }
+    px[i*4]   = r > 255 ? 255 : r;
+    px[i*4+1] = g > 255 ? 255 : g;
+    px[i*4+2] = b > 255 ? 255 : b;
+    px[i*4+3] = 255;
+  }
+  octx.putImageData(img, 0, 0);
+  ctx.drawImage(off, 0, 0, cv.width, cv.height);
+
+  if ((frame++ & 15) === 0) {
+    let locked = 0;
+    for (let i = 0; i < SZ; i++) if (o[i] > LOCK) locked++;
+    const ci = IX(Math.max(0, Math.min(N - 1, mx | 0)), Math.max(0, Math.min(N - 1, my | 0)));
+    document.getElementById('stats').textContent =
+      `permanent cells ${locked}\nhere: m ${m[ci].toFixed(2)}  e ${e[ci].toFixed(2)}  o ${o[ci].toFixed(2)}  q ${q[ci].toFixed(2)}`;
+  }
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
